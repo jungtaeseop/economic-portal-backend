@@ -1,0 +1,513 @@
+package com.portal.economicportalbackend.economicportal.adapter.out.api;
+
+import com.portal.economicportalbackend.economicportal.adapter.out.api.fred.FredApiClient;
+import com.portal.economicportalbackend.economicportal.adapter.out.api.fred.dto.FredObservationsResponse;
+import com.portal.economicportalbackend.economicportal.adapter.out.api.fred.dto.FredSeriesResponse;
+import com.portal.economicportalbackend.economicportal.adapter.out.api.alphavantage.AlphaVantageApiClient;
+import com.portal.economicportalbackend.economicportal.adapter.out.api.alphavantage.dto.AlphaVantageTimeSeriesResponse;
+import com.portal.economicportalbackend.economicportal.adapter.out.api.alphavantage.dto.AlphaVantageEconomicIndicatorResponse;
+import com.portal.economicportalbackend.economicportal.adapter.out.api.finnhub.FinnhubApiClient;
+import com.portal.economicportalbackend.economicportal.adapter.out.api.finnhub.dto.FinnhubQuoteResponse;
+import com.portal.economicportalbackend.economicportal.adapter.out.api.finnhub.dto.FinnhubCandleResponse;
+import com.portal.economicportalbackend.economicportal.adapter.out.api.finnhub.dto.FinnhubCompanyResponse;
+import com.portal.economicportalbackend.economicportal.adapter.out.api.finnhub.dto.FinnhubEconomicDataResponse;
+import com.portal.economicportalbackend.economicportal.adapter.out.persistence.EconomicDataPersistenceService;
+import com.portal.economicportalbackend.economicportal.domain.model.EconomicData;
+import com.portal.economicportalbackend.economicportal.domain.model.EconomicIndicator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClientException;
+
+import java.time.LocalDate;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * API 데이터 수집 및 저장을 담당하는 서비스
+ * FRED API, Alpha Vantage API, Finnhub API로부터 데이터를 수집하여 데이터베이스에 저장
+ */
+@Service
+public class DataCollectionService {
+
+    private static final Logger logger = LoggerFactory.getLogger(DataCollectionService.class);
+    
+    private final FredApiClient fredApiClient;
+    private final AlphaVantageApiClient alphaVantageApiClient;
+    private final FinnhubApiClient finnhubApiClient;
+    private final EconomicDataPersistenceService persistenceService;
+    private final ExecutorService executorService;
+
+    @Autowired
+    public DataCollectionService(FredApiClient fredApiClient,
+                               AlphaVantageApiClient alphaVantageApiClient,
+                               FinnhubApiClient finnhubApiClient,
+                               EconomicDataPersistenceService persistenceService) {
+        this.fredApiClient = fredApiClient;
+        this.alphaVantageApiClient = alphaVantageApiClient;
+        this.finnhubApiClient = finnhubApiClient;
+        this.persistenceService = persistenceService;
+        this.executorService = Executors.newFixedThreadPool(5); // API 호출 제한을 고려한 스레드 풀
+    }
+
+    /**
+     * FRED 시리즈 데이터 수집 및 저장
+     */
+    public CompletableFuture<DataCollectionResult> collectFredSeries(String seriesId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                logger.info("Starting FRED data collection for series: {}", seriesId);
+
+                // 1. 시리즈 정보 수집 및 저장
+                FredSeriesResponse seriesResponse = fredApiClient.getSeries(seriesId);
+                if (seriesResponse == null || seriesResponse.getSeries() == null || seriesResponse.getSeries().isEmpty()) {
+                    throw new DataCollectionException("No series data found for: " + seriesId);
+                }
+
+                EconomicIndicator indicator = persistenceService.saveFredSeries(seriesResponse);
+                
+                // 2. 관측값 수집 및 저장
+                FredObservationsResponse observationsResponse = fredApiClient.getObservations(seriesId);
+                if (observationsResponse == null || observationsResponse.getObservations() == null) {
+                    throw new DataCollectionException("No observations data found for: " + seriesId);
+                }
+
+                List<EconomicData> dataList = persistenceService.saveFredObservations(seriesId, observationsResponse);
+
+                logger.info("Successfully collected FRED data for series: {}, {} observations saved", 
+                          seriesId, dataList.size());
+
+                return new DataCollectionResult(true, seriesId, dataList.size(), 
+                                              "FRED data collection completed successfully");
+
+            } catch (RestClientException e) {
+                logger.error("API error while collecting FRED data for series: {}", seriesId, e);
+                return new DataCollectionResult(false, seriesId, 0, 
+                                              "API error: " + e.getMessage());
+            } catch (Exception e) {
+                logger.error("Error collecting FRED data for series: {}", seriesId, e);
+                return new DataCollectionResult(false, seriesId, 0, 
+                                              "Error: " + e.getMessage());
+            }
+        }, executorService);
+    }
+
+    /**
+     * FRED 시리즈 데이터 수집 (날짜 범위 지정)
+     */
+    public CompletableFuture<DataCollectionResult> collectFredSeries(String seriesId, 
+                                                                   LocalDate startDate, 
+                                                                   LocalDate endDate) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                logger.info("Starting FRED data collection for series: {} from {} to {}", 
+                          seriesId, startDate, endDate);
+
+                // 1. 시리즈 정보 수집 및 저장
+                FredSeriesResponse seriesResponse = fredApiClient.getSeries(seriesId);
+                if (seriesResponse == null || seriesResponse.getSeries() == null || seriesResponse.getSeries().isEmpty()) {
+                    throw new DataCollectionException("No series data found for: " + seriesId);
+                }
+
+                persistenceService.saveFredSeries(seriesResponse);
+                
+                // 2. 관측값 수집 및 저장 (날짜 범위 지정)
+                FredObservationsResponse observationsResponse = fredApiClient.getObservations(seriesId, startDate, endDate);
+                if (observationsResponse == null || observationsResponse.getObservations() == null) {
+                    throw new DataCollectionException("No observations data found for: " + seriesId);
+                }
+
+                List<EconomicData> dataList = persistenceService.saveFredObservations(seriesId, observationsResponse);
+
+                logger.info("Successfully collected FRED data for series: {}, {} observations saved", 
+                          seriesId, dataList.size());
+
+                return new DataCollectionResult(true, seriesId, dataList.size(), 
+                                              "FRED data collection completed successfully");
+
+            } catch (Exception e) {
+                logger.error("Error collecting FRED data for series: {}", seriesId, e);
+                return new DataCollectionResult(false, seriesId, 0, 
+                                              "Error: " + e.getMessage());
+            }
+        }, executorService);
+    }
+
+    /**
+     * Alpha Vantage 주식 데이터 수집 및 저장
+     */
+    public CompletableFuture<DataCollectionResult> collectAlphaVantageStock(String symbol) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                logger.info("Starting Alpha Vantage stock data collection for symbol: {}", symbol);
+
+                AlphaVantageTimeSeriesResponse response = alphaVantageApiClient.getDailyTimeSeries(symbol);
+                if (response == null) {
+                    throw new DataCollectionException("No response received for: " + symbol);
+                }
+
+                // API 호출 제한 메시지 체크
+                if (response.getInformation() != null && response.getInformation().contains("rate limit")) {
+                    throw new DataCollectionException("API rate limit exceeded: " + response.getInformation());
+                }
+
+                if (response.getErrorMessage() != null) {
+                    throw new DataCollectionException("API error: " + response.getErrorMessage());
+                }
+
+                if (response.getNote() != null && response.getNote().contains("premium")) {
+                    throw new DataCollectionException("API subscription required: " + response.getNote());
+                }
+
+                if (response.getMetaData() == null || response.getFirstTimeSeries().isEmpty()) {
+                    throw new DataCollectionException("No stock data found for: " + symbol);
+                }
+
+                List<EconomicData> dataList = persistenceService.saveAlphaVantageTimeSeries(symbol, response);
+
+                logger.info("Successfully collected Alpha Vantage stock data for symbol: {}, {} data points saved", 
+                          symbol, dataList.size());
+
+                return new DataCollectionResult(true, symbol, dataList.size(), 
+                                              "Alpha Vantage stock data collection completed successfully");
+
+            } catch (Exception e) {
+                logger.error("Error collecting Alpha Vantage stock data for symbol: {}", symbol, e);
+                return new DataCollectionResult(false, symbol, 0, 
+                                              "Error: " + e.getMessage());
+            }
+        }, executorService);
+    }
+
+    /**
+     * Alpha Vantage 경제 지표 데이터 수집 및 저장
+     */
+    public CompletableFuture<DataCollectionResult> collectAlphaVantageEconomicIndicator(String indicatorType) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                logger.info("Starting Alpha Vantage economic indicator collection for: {}", indicatorType);
+
+                AlphaVantageEconomicIndicatorResponse response = null;
+                
+                switch (indicatorType.toUpperCase()) {
+                    case "GDP":
+                    case "REAL_GDP":
+                        response = alphaVantageApiClient.getRealGDP();
+                        break;
+                    case "INFLATION":
+                        response = alphaVantageApiClient.getInflation();
+                        break;
+                    case "UNEMPLOYMENT":
+                        response = alphaVantageApiClient.getUnemploymentRate();
+                        break;
+                    case "FEDERAL_FUNDS_RATE":
+                        response = alphaVantageApiClient.getFederalFundsRate();
+                        break;
+                    case "CPI":
+                        response = alphaVantageApiClient.getCPI();
+                        break;
+                    default:
+                        throw new DataCollectionException("Unsupported indicator type: " + indicatorType);
+                }
+
+                if (response == null) {
+                    throw new DataCollectionException("No response received for: " + indicatorType);
+                }
+
+                if (response.getErrorMessage() != null) {
+                    throw new DataCollectionException("API error: " + response.getErrorMessage());
+                }
+
+                if (response.getNote() != null && (response.getNote().contains("premium") || response.getNote().contains("rate limit"))) {
+                    throw new DataCollectionException("API limitation: " + response.getNote());
+                }
+
+                if (response.getData() == null || response.getData().isEmpty()) {
+                    throw new DataCollectionException("No economic indicator data found for: " + indicatorType);
+                }
+
+                List<EconomicData> dataList = persistenceService.saveAlphaVantageEconomicIndicator(indicatorType, response);
+
+                logger.info("Successfully collected Alpha Vantage economic indicator for: {}, {} data points saved", 
+                          indicatorType, dataList.size());
+
+                return new DataCollectionResult(true, indicatorType, dataList.size(), 
+                                              "Alpha Vantage economic indicator collection completed successfully");
+
+            } catch (Exception e) {
+                logger.error("Error collecting Alpha Vantage economic indicator for: {}", indicatorType, e);
+                return new DataCollectionResult(false, indicatorType, 0, 
+                                              "Error: " + e.getMessage());
+            }
+        }, executorService);
+    }
+
+    /**
+     * 여러 FRED 시리즈를 동시에 수집
+     */
+    public CompletableFuture<List<DataCollectionResult>> collectMultipleFredSeries(List<String> seriesIds) {
+        List<CompletableFuture<DataCollectionResult>> futures = seriesIds.stream()
+                .map(this::collectFredSeries)
+                .toList();
+
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                .thenApply(v -> futures.stream()
+                        .map(CompletableFuture::join)
+                        .toList());
+    }
+
+    /**
+     * 모든 주요 경제 지표 수집
+     */
+    public CompletableFuture<List<DataCollectionResult>> collectAllMajorIndicators() {
+        List<String> indicators = List.of("REAL_GDP", "INFLATION", "UNEMPLOYMENT", "FEDERAL_FUNDS_RATE", "CPI");
+        
+        List<CompletableFuture<DataCollectionResult>> futures = indicators.stream()
+                .map(this::collectAlphaVantageEconomicIndicator)
+                .toList();
+
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                .thenApply(v -> futures.stream()
+                        .map(CompletableFuture::join)
+                        .toList());
+    }
+
+    /**
+     * Finnhub 실시간 주식 시세 수집 및 저장
+     */
+    public CompletableFuture<DataCollectionResult> collectFinnhubQuote(String symbol) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                logger.info("Starting Finnhub quote collection for symbol: {}", symbol);
+
+                FinnhubQuoteResponse response = finnhubApiClient.getQuote(symbol);
+                if (response == null || response.getCurrentPrice() == null) {
+                    throw new DataCollectionException("No quote data found for: " + symbol);
+                }
+
+                EconomicData data = persistenceService.saveFinnhubQuote(symbol, response);
+
+                logger.info("Successfully collected Finnhub quote data for symbol: {}", symbol);
+
+                return new DataCollectionResult(true, symbol, 1, 
+                                              "Finnhub quote data collection completed successfully");
+
+            } catch (Exception e) {
+                logger.error("Error collecting Finnhub quote data for symbol: {}", symbol, e);
+                return new DataCollectionResult(false, symbol, 0, 
+                                              "Error: " + e.getMessage());
+            }
+        }, executorService);
+    }
+
+    /**
+     * Finnhub 캔들스틱 데이터 수집 및 저장 (최근 30일)
+     */
+    public CompletableFuture<DataCollectionResult> collectFinnhubRecentCandles(String symbol) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                logger.info("Starting Finnhub recent candles collection for symbol: {}", symbol);
+
+                FinnhubCandleResponse response = finnhubApiClient.getRecentDailyCandles(symbol);
+                if (response == null || !response.isValid()) {
+                    throw new DataCollectionException("No candle data found for: " + symbol);
+                }
+
+                List<EconomicData> dataList = persistenceService.saveFinnhubCandles(symbol, response);
+
+                logger.info("Successfully collected Finnhub candle data for symbol: {}, {} data points saved", 
+                          symbol, dataList.size());
+
+                return new DataCollectionResult(true, symbol, dataList.size(), 
+                                              "Finnhub candle data collection completed successfully");
+
+            } catch (Exception e) {
+                logger.error("Error collecting Finnhub candle data for symbol: {}", symbol, e);
+                return new DataCollectionResult(false, symbol, 0, 
+                                              "Error: " + e.getMessage());
+            }
+        }, executorService);
+    }
+
+    /**
+     * Finnhub 캔들스틱 데이터 수집 및 저장 (날짜 범위 지정)
+     */
+    public CompletableFuture<DataCollectionResult> collectFinnhubCandles(String symbol, 
+                                                                        LocalDate startDate, 
+                                                                        LocalDate endDate) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                logger.info("Starting Finnhub candles collection for symbol: {} from {} to {}", 
+                          symbol, startDate, endDate);
+
+                FinnhubCandleResponse response = finnhubApiClient.getDailyCandles(symbol, startDate, endDate);
+                if (response == null || !response.isValid()) {
+                    throw new DataCollectionException("No candle data found for: " + symbol);
+                }
+
+                List<EconomicData> dataList = persistenceService.saveFinnhubCandles(symbol, response);
+
+                logger.info("Successfully collected Finnhub candle data for symbol: {}, {} data points saved", 
+                          symbol, dataList.size());
+
+                return new DataCollectionResult(true, symbol, dataList.size(), 
+                                              "Finnhub candle data collection completed successfully");
+
+            } catch (Exception e) {
+                logger.error("Error collecting Finnhub candle data for symbol: {}", symbol, e);
+                return new DataCollectionResult(false, symbol, 0, 
+                                              "Error: " + e.getMessage());
+            }
+        }, executorService);
+    }
+
+    /**
+     * Finnhub 회사 프로필 정보 수집 및 저장
+     */
+    public CompletableFuture<DataCollectionResult> collectFinnhubCompanyProfile(String symbol) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                logger.info("Starting Finnhub company profile collection for symbol: {}", symbol);
+
+                FinnhubCompanyResponse response = finnhubApiClient.getCompanyProfile(symbol);
+                if (response == null || response.getName() == null) {
+                    throw new DataCollectionException("No company profile data found for: " + symbol);
+                }
+
+                EconomicIndicator indicator = persistenceService.saveFinnhubCompanyProfile(symbol, response);
+
+                logger.info("Successfully collected Finnhub company profile for symbol: {}", symbol);
+
+                return new DataCollectionResult(true, symbol, 1, 
+                                              "Finnhub company profile collection completed successfully");
+
+            } catch (Exception e) {
+                logger.error("Error collecting Finnhub company profile for symbol: {}", symbol, e);
+                return new DataCollectionResult(false, symbol, 0, 
+                                              "Error: " + e.getMessage());
+            }
+        }, executorService);
+    }
+
+    /**
+     * Finnhub 경제 지표 데이터 수집 및 저장
+     */
+    public CompletableFuture<DataCollectionResult> collectFinnhubEconomicData(String indicatorCode) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                logger.info("Starting Finnhub economic data collection for: {}", indicatorCode);
+
+                FinnhubEconomicDataResponse response = finnhubApiClient.getEconomicData(indicatorCode);
+                if (response == null || !response.isValid()) {
+                    throw new DataCollectionException("No economic data found for: " + indicatorCode);
+                }
+
+                List<EconomicData> dataList = persistenceService.saveFinnhubEconomicData(indicatorCode, response);
+
+                logger.info("Successfully collected Finnhub economic data for: {}, {} data points saved", 
+                          indicatorCode, dataList.size());
+
+                return new DataCollectionResult(true, indicatorCode, dataList.size(), 
+                                              "Finnhub economic data collection completed successfully");
+
+            } catch (Exception e) {
+                logger.error("Error collecting Finnhub economic data for: {}", indicatorCode, e);
+                return new DataCollectionResult(false, indicatorCode, 0, 
+                                              "Error: " + e.getMessage());
+            }
+        }, executorService);
+    }
+
+    /**
+     * Finnhub 주요 경제 지표 수집 (GDP, 실업률, 인플레이션, 연방기금금리)
+     */
+    public CompletableFuture<List<DataCollectionResult>> collectFinnhubMajorEconomicIndicators() {
+        List<String> indicators = List.of("US-GDP", "US-UNRATE", "US-CPI", "US-FEDFUNDS", "US-INDPRO", "US-RSALES");
+        
+        List<CompletableFuture<DataCollectionResult>> futures = indicators.stream()
+                .map(this::collectFinnhubEconomicData)
+                .toList();
+
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                .thenApply(v -> futures.stream()
+                        .map(CompletableFuture::join)
+                        .toList());
+    }
+
+    /**
+     * Finnhub 주요 주식 데이터 수집 (Apple, Tesla 등)
+     */
+    public CompletableFuture<List<DataCollectionResult>> collectFinnhubMajorStocks() {
+        List<String> stocks = List.of("AAPL", "TSLA", "GOOGL", "MSFT", "AMZN", "META", "NVDA");
+        
+        List<CompletableFuture<DataCollectionResult>> futures = stocks.stream()
+                .map(symbol -> {
+                    // 회사 프로필과 최근 주가 데이터를 모두 수집
+                    return collectFinnhubCompanyProfile(symbol)
+                            .thenCompose(profileResult -> collectFinnhubRecentCandles(symbol));
+                })
+                .toList();
+
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                .thenApply(v -> futures.stream()
+                        .map(CompletableFuture::join)
+                        .toList());
+    }
+
+    /**
+     * 개별 주식에 대한 완전한 Finnhub 데이터 수집 (프로필 + 최근 주가)
+     */
+    public CompletableFuture<DataCollectionResult> collectCompleteStockData(String symbol) {
+        return collectFinnhubCompanyProfile(symbol)
+                .thenCompose(profileResult -> {
+                    if (!profileResult.isSuccess()) {
+                        return CompletableFuture.completedFuture(profileResult);
+                    }
+                    return collectFinnhubRecentCandles(symbol);
+                });
+    }
+
+    /**
+     * 데이터 수집 결과를 나타내는 클래스
+     */
+    public static class DataCollectionResult {
+        private final boolean success;
+        private final String identifier;
+        private final int dataPointsCollected;
+        private final String message;
+
+        public DataCollectionResult(boolean success, String identifier, int dataPointsCollected, String message) {
+            this.success = success;
+            this.identifier = identifier;
+            this.dataPointsCollected = dataPointsCollected;
+            this.message = message;
+        }
+
+        public boolean isSuccess() { return success; }
+        public String getIdentifier() { return identifier; }
+        public int getDataPointsCollected() { return dataPointsCollected; }
+        public String getMessage() { return message; }
+
+        @Override
+        public String toString() {
+            return String.format("DataCollectionResult{success=%s, identifier='%s', dataPoints=%d, message='%s'}", 
+                               success, identifier, dataPointsCollected, message);
+        }
+    }
+
+    /**
+     * 데이터 수집 예외
+     */
+    public static class DataCollectionException extends RuntimeException {
+        public DataCollectionException(String message) {
+            super(message);
+        }
+        
+        public DataCollectionException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+}
